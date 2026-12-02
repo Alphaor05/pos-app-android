@@ -8,7 +8,6 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import com.dantsu.escposprinter.EscPosPrinter
 import com.dantsu.escposprinter.connection.DeviceConnection
-import com.dantsu.escposprinter.connection.bluetooth.BluetoothConnection
 import com.dantsu.escposprinter.connection.usb.UsbConnection
 import com.dantsu.escposprinter.connection.usb.UsbPrintersConnections
 import com.dantsu.escposprinter.connection.tcp.TcpConnection
@@ -49,34 +48,6 @@ class PrinterManager(private val context: Context) {
     private var bluetoothStateReceiver: BroadcastReceiver? = null
     
     private val ACTION_USB_PERMISSION = "com.alphaor05.crunchnum.USB_PERMISSION"
-
-    /**
-     * DantSu's BluetoothConnection picks the first UUID advertised by the
-     * device unless the standard SPP UUID happens to be in the list. Dual-mode
-     * and BLE-first printers often advertise a vendor/BLE service UUID first,
-     * so the library opens RFCOMM with the wrong service and fails even though
-     * the printer is paired and supports SPP. Force the standard SPP UUID.
-     */
-    private class SppBluetoothConnection(device: BluetoothDevice) : BluetoothConnection(device) {
-        private var useStandardSppUuid = true
-
-        override fun getDeviceUUID(): UUID =
-            if (useStandardSppUuid) UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
-            else super.getDeviceUUID()
-
-        /** Try standard SPP first, then the printer's advertised UUID. */
-        @Throws(com.dantsu.escposprinter.exceptions.EscPosConnectionException::class)
-        override fun connect(): BluetoothConnection {
-            return try {
-                super.connect()
-            } catch (e: com.dantsu.escposprinter.exceptions.EscPosConnectionException) {
-                if (!useStandardSppUuid) throw e
-                disconnect()
-                useStandardSppUuid = false
-                super.connect()
-            }
-        }
-    }
 
     /**
      * Distance in millimetres to feed the paper after the last printed line and
@@ -476,7 +447,8 @@ class PrinterManager(private val context: Context) {
     }
 
     /**
-     * Build a Bluetooth connection that always uses the SPP service UUID.
+     * Build a Bluetooth connection that always targets the standard SPP UUID
+     * and falls back through secure, insecure and legacy RFCOMM sockets.
      * BLE-only printers are reported explicitly instead of being mislabelled
      * as "not paired" after an RFCOMM connect failure.
      */
@@ -492,7 +464,7 @@ class PrinterManager(private val context: Context) {
             }
             if (!hasSpp) throw IllegalStateException("BLE_ONLY")
         }
-        return SppBluetoothConnection(device)
+        return ResilientBluetoothConnection(device)
     }
 
     /**
