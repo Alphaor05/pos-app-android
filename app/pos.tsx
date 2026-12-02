@@ -135,6 +135,7 @@ async function fetchProductsFromSupabase(shopId: string | null): Promise<Product
   }
 
   let allRows: any[] = [];
+  let lastPageLength = -1;
   try {
     let query = supabase.from('products').select('*, product_shop_stock(price, in_stock, available)').order('name', { ascending: true });
     if (shopId) {
@@ -144,6 +145,7 @@ async function fetchProductsFromSupabase(shopId: string | null): Promise<Product
       const { data, error } = await withTimeout(query.range(from, from + PRODUCT_PAGE_SIZE - 1), NETWORK_TIMEOUT_MS);
       if (error) throw error;
       const page = data ?? [];
+      lastPageLength = page.length;
       allRows.push(...page);
       if (page.length < PRODUCT_PAGE_SIZE) break;
     }
@@ -166,7 +168,9 @@ async function fetchProductsFromSupabase(shopId: string | null): Promise<Product
     };
   });
 
-  const fetchComplete = expected === null || allRows.length >= expected;
+  const fetchComplete =
+    (typeof expected === 'number' && allRows.length >= expected) ||
+    (expected === null && lastPageLength >= 0 && lastPageLength < PRODUCT_PAGE_SIZE);
   if (!fetchComplete) {
     // Do NOT replace the cached catalog with a partial download: serve the
     // last complete cache, or the partial fresh data if no cache exists.
