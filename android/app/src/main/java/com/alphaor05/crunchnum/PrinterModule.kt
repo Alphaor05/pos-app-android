@@ -25,6 +25,7 @@ class PrinterModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
         Log.d(TAG, "Destroying PrinterModule - Cleaning up hardware listeners")
         printerManager.unregisterReceivers()
         printerManager.unregisterBluetoothReceivers()
+        printerManager.unbindPrinter()
     }
 
     /**
@@ -52,6 +53,22 @@ class PrinterModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
     }
 
     /**
+     * Sets how far the paper feeds before the cutter fires. This is the blank
+     * gap between one receipt and the next. Optional: older JS bundles simply
+     * don't call it and the native default (10mm) is used.
+     */
+    @ReactMethod
+    fun setFeedPaperMM(feedPaperMM: Float, promise: Promise) {
+        try {
+            printerManager.setFeedPaperMM(feedPaperMM)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in setFeedPaperMM", e)
+            promise.reject("FEED_ERROR", e.message, e)
+        }
+    }
+
+    /**
      * Verify hardware connection
      */
     @ReactMethod
@@ -72,6 +89,58 @@ class PrinterModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
                 putString("status", "UNREACHABLE")
                 putString("message", "Verification error: ${e.message}")
             })
+        }
+    }
+
+    /**
+     * Bind the selected Bluetooth printer and keep its SPP socket open.
+     * JS retries this on app resume and Bluetooth/bonding events.
+     */
+    @ReactMethod
+    fun bindPrinter(identifier: String, printMode: String, promise: Promise) {
+        try {
+            val result = printerManager.bindPrinter(identifier, printMode)
+            promise.resolve(WritableNativeMap().apply {
+                putString("status", result)
+                putString("message", getVerifyErrorMessage(result))
+            })
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in bindPrinter", e)
+            promise.resolve(WritableNativeMap().apply {
+                putString("status", "UNREACHABLE")
+                putString("message", "Binding error: ${e.message}")
+            })
+        }
+    }
+
+    @ReactMethod
+    fun isPrinterBound(identifier: String, printMode: String, promise: Promise) {
+        try {
+            promise.resolve(printerManager.isPrinterBound(identifier, printMode))
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in isPrinterBound", e)
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun unbindPrinter(promise: Promise) {
+        try {
+            printerManager.unbindPrinter()
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in unbindPrinter", e)
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun isBluetoothEnabled(promise: Promise) {
+        try {
+            promise.resolve(printerManager.isBluetoothEnabled())
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in isBluetoothEnabled", e)
+            promise.resolve(false)
         }
     }
 
@@ -215,8 +284,14 @@ class PrinterModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
         return when (status) {
             "SUCCESS" -> "Hardware verified and ready"
             "NO_BLUETOOTH" -> "Bluetooth is not available"
-            "UNREACHABLE" -> "Printer could not be reached"
+            "NO_PERMISSION" -> "Nearby Devices permission is required"
             "BONDING_REQUIRED" -> "Device needs to be paired first"
+            "BLE_ONLY_UNSUPPORTED", "UNSUPPORTED_PRINTER" -> "Bluetooth Low Energy printers are not supported"
+            "INVALID_DEVICE" -> "Invalid printer address"
+            "TIMEOUT" -> "Printer did not respond in time"
+            "SPP_CONNECT_FAILED" -> "Printer is paired but did not accept an SPP connection"
+            "UNSUPPORTED_BINDING" -> "Only Bluetooth printers can be bound"
+            "UNREACHABLE" -> "Printer could not be reached"
             else -> "Verification status unknown ($status)"
         }
     }

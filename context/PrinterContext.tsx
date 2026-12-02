@@ -1,5 +1,5 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, ReactNode } from 'react';
-import { Platform, Alert, AppState, DeviceEventEmitter, NativeModules } from 'react-native';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef, useCallback, ReactNode } from 'react';
+import { Platform, Alert, AppState, DeviceEventEmitter } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { printerService } from '@/lib/printerService';
@@ -54,7 +54,7 @@ interface PrinterContextValue {
   connect: (device: PrinterDevice, mode?: ConnectionMode) => Promise<void>;
   connectByString: (input: string, mode?: ConnectionMode) => Promise<void>;
   removeSavedPrinter: (address: string) => Promise<void>;
-  disconnect: () => void;
+  disconnect: () => Promise<void>;
   printReceipt: (data: ReceiptData) => Promise<boolean>;
   testPrint: (targetDevice?: PrinterDevice) => Promise<boolean>;
   refreshPairedDevices: () => Promise<void>;
@@ -69,6 +69,40 @@ interface PrinterContextValue {
 
 const PrinterContext = createContext<PrinterContextValue | null>(null);
 
+function normalizePrinterAddress(address: string): string {
+  return address.replace(/^BT:/i, '').trim().toUpperCase();
+}
+
+/** Verification failures other than SUCCESS need accurate user feedback. */
+function verificationFailureMessage(code: string, mode: ConnectionMode): string | null {
+  switch (code) {
+    case 'SUCCESS':
+      return null;
+    case 'NO_BLUETOOTH':
+      return 'Bluetooth is disabled. Enable it and try again.';
+    case 'NO_PERMISSION':
+      return 'Grant the Nearby Devices permission to this app, then try again.';
+    case 'BONDING_REQUIRED':
+      return 'This printer is not paired. Pair it in Android Bluetooth settings, then try again.';
+    case 'BLE_ONLY_UNSUPPORTED':
+    case 'UNSUPPORTED_PRINTER':
+      return 'This printer supports Bluetooth Low Energy only. Printing requires Bluetooth Classic (SPP) with ESC/POS support.';
+    case 'INVALID_DEVICE':
+      return 'Invalid printer address. Check the MAC address and try again.';
+    case 'TIMEOUT':
+      return 'The printer did not respond in time.';
+    case 'SPP_CONNECT_FAILED':
+    case 'UNSUPPORTED_BINDING':
+    case 'BUSY':
+    case 'CONNECTION_FAILED':
+    case 'UNREACHABLE':
+    default:
+      return mode === 'Bluetooth'
+        ? 'The printer is paired but did not accept a Bluetooth SPP connection. Check that it supports ESC/POS over Bluetooth Classic, is powered on, and is not connected to another device.'
+        : 'Could not reach the printer. Check the connection and try again.';
+  }
+}
+
 export function PrinterProvider({ children }: { children: ReactNode }) {
   const { shopId } = useAuth();
   const [connectedDevice, setConnectedDevice] = useState<PrinterDevice | null>(null);
@@ -80,11 +114,67 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
   const [isScanning, setIsScanning] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
 
+  const activePrinterRef = useRef<PrinterDevice | null>(null);
+  const retryBindRef = useRef<(device?: PrinterDevice) => Promise<boolean>>(async () => false);
+  const bindingInFlightRef = useRef(false);
+
+  useEffect(() => {
+    activePrinterRef.current = connectedDevice;
+  }, [connectedDevice]);
+
+  /**
+   * Sticky binding: reconnect to the remembered printer whenever Bluetooth is
+   * available and the printer answers. A single in-flight guard prevents the
+   * resume/interval/event retries from stacking up.
+   */
+  const retryBind = useCallback(async (deviceOverride?: PrinterDevice): Promise<boolean> => {
+    const target = deviceOverride || activePrinterRef.current;
+    if (!target || Platform.OS !== 'android') return false;
+    if (bindingInFlightRef.current) return false;
+    bindingInFlightRef.current = true;
+
+    try {
+      const mode = target.printMode || connectionMode;
+      if (mode === 'Bluetooth') {
+        const enabled = await printerService.isBluetoothEnabled();
+        if (!enabled) {
+          setStatus('bluetooth_off');
+          return false;
+        }
+      }
+
+      const address = normalizePrinterAddress(target.address);
+      const result = await printerService.bindPrinter(address, mode);
+      if (result === 'SUCCESS') {
+        setStatus('connected');
+        return true;
+      }
+      if (result === 'NO_BLUETOOTH') {
+        setStatus('bluetooth_off');
+        return false;
+      }
+      if (result === 'BUSY') return false;
+
+      setStatus('failed');
+      return false;
+    } catch (error) {
+      console.warn('[PrinterContext] bind retry failed:', error);
+      setStatus('failed');
+      return false;
+    } finally {
+      bindingInFlightRef.current = false;
+    }
+  }, [connectionMode]);
+
+  useEffect(() => {
+    retryBindRef.current = retryBind;
+  }, [retryBind]);
+
   useEffect(() => {
     const initPrinter = async () => {
       // Load saved mode
-      const savedMode = await AsyncStorage.getItem('pos_printer_mode');
-      if (savedMode) setConnectionMode(savedMode as ConnectionMode);
+      const savedMode = await AsyncStorage.getItem('pos_printer_mode') as ConnectionMode | null;
+      if (savedMode) setConnectionMode(savedMode);
 
       // Load saved printers
       const savedList = await AsyncStorage.getItem(SAVED_PRINTERS_KEY);
@@ -97,28 +187,20 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
       const stored = await AsyncStorage.getItem(STORAGE_KEY);
       if (stored) {
         try {
-          const device = JSON.parse(stored) as PrinterDevice;
+          const parsed = JSON.parse(stored) as PrinterDevice;
+          const device: PrinterDevice = {
+            ...parsed,
+            printMode: parsed.printMode || savedMode || 'Bluetooth'
+          };
+          activePrinterRef.current = device;
           setConnectedDevice(device);
           setStatus('connecting');
 
-          // Verify if the stored device is actually reachable
-          if (NativeModules.PrinterModule?.verifyHardware) {
-            try {
-              const result = await NativeModules.PrinterModule.verifyHardware(device.address, device.printMode || 'Bluetooth');
-              const status_code = typeof result === 'string' ? result : result?.status || 'UNREACHABLE';
-              
-              if (status_code === 'SUCCESS') {
-                setStatus('connected');
-              } else if (status_code === 'NO_BLUETOOTH') {
-                setStatus('bluetooth_off');
-              } else {
-                setStatus('failed');
-              }
-            } catch (verifyError) {
-              setStatus('failed');
-            }
-          } else {
+          // Bind the stored printer immediately so it stays connected.
+          if (Platform.OS !== 'android') {
             setStatus('connected');
+          } else {
+            await retryBindRef.current(device);
           }
         } catch (e) {
           AsyncStorage.removeItem(STORAGE_KEY);
@@ -134,6 +216,8 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
     const subscription = AppState.addEventListener('change', nextAppState => {
       if (nextAppState === 'active') {
         refreshPairedDevices();
+        const target = activePrinterRef.current;
+        if (target) retryBindRef.current(target);
       }
     });
 
@@ -142,25 +226,30 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Persistent reconnection logic
+  // Persistent binding: check the native socket and reconnect if it dropped.
   useEffect(() => {
-    if (status === 'connected' || status === 'scanning' || status === 'connecting' || status === 'bluetooth_off') return;
     if (!connectedDevice) return;
 
     const interval = setInterval(async () => {
-      if (NativeModules.PrinterModule?.verifyHardware) {
-        try {
-          const result = await NativeModules.PrinterModule.verifyHardware(connectedDevice.address, connectedDevice.printMode || connectionMode);
-          const status_code = typeof result === 'string' ? result : result?.status || 'UNREACHABLE';
-          if (status_code === 'SUCCESS') {
-            setStatus('connected');
-          }
-        } catch (e) {}
+      const target = activePrinterRef.current;
+      if (!target || isPrinting) return;
+
+      const mode = target.printMode || connectionMode;
+      if (mode === 'Bluetooth') {
+        const enabled = await printerService.isBluetoothEnabled();
+        if (!enabled) {
+          setStatus('bluetooth_off');
+          return;
+        }
       }
-    }, 30000); // Check every 30 seconds
+
+      const address = normalizePrinterAddress(target.address);
+      const bound = await printerService.isPrinterBound(address, mode);
+      if (!bound) await retryBindRef.current(target);
+    }, 20000);
 
     return () => clearInterval(interval);
-  }, [status, connectedDevice?.address]);
+  }, [connectedDevice?.address, connectionMode, isPrinting]);
 
   // NOTE: onDeviceFound listener removed — Bluetooth discovery (startDiscovery) is
   // disabled. We read bonded devices only; no scanning events will ever fire.
@@ -192,21 +281,41 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
   }, [connectedDevice?.address]);
 
   useEffect(() => {
-    // Listen for Bluetooth status changes (State & Pairing)
+    // Listen for Bluetooth state, pairing and ACL connect/disconnect events.
     const sub = DeviceEventEmitter.addListener('onBluetoothStatusChanged', (event) => {
       console.log('[PrinterContext] Bluetooth Status Event:', event);
       const { status: btStatus, address } = event;
-      
+      const target = activePrinterRef.current;
+
       if (btStatus === 'OFF') {
         setStatus('bluetooth_off');
-      } else if (btStatus === 'ON') {
-        setStatus(connectedDevice ? 'connected' : 'disconnected');
+        printerService.unbindPrinter().catch(() => {});
+        return;
+      }
+
+      if (btStatus === 'ON') {
         refreshPairedDevices();
-      } else if (btStatus === 'PAIRED') {
+        if (target) retryBindRef.current(target);
+        return;
+      }
+
+      if (btStatus === 'PAIRED') {
         refreshPairedDevices();
-        // If the device just paired was our target, try to finish the connection
-        if (connectedDevice?.address === address) {
-           setStatus('connected');
+        if (target && normalizePrinterAddress(target.address) === normalizePrinterAddress(address || '')) {
+          retryBindRef.current(target);
+        }
+        return;
+      }
+
+      if ((btStatus === 'CONNECTED' || btStatus === 'DISCONNECTED') && target) {
+        if (normalizePrinterAddress(target.address) === normalizePrinterAddress(address || '')) {
+          if (btStatus === 'CONNECTED') {
+            retryBindRef.current(target);
+          } else {
+            // Force the next periodic pass to reconnect once the printer is back.
+            printerService.unbindPrinter().catch(() => {});
+            setStatus('failed');
+          }
         }
       }
     });
@@ -214,7 +323,7 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
     return () => {
       sub.remove();
     };
-  }, [connectedDevice?.address]);
+  }, []);
 
   const refreshPairedDevices = async () => {
     try {
@@ -361,25 +470,26 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
         await requestUsbPermission(device.address);
       }
 
-      // 1. HARDWARE VERIFICATION
-      if (NativeModules.PrinterModule?.verifyHardware) {
+      const cleanAddress = device.address.replace(/^BT:|^TCP:|^USB:/, '');
+      const cleanDevice = { ...device, address: cleanAddress, printMode: targetMode };
+
+      // Release any previous sticky socket before changing the selected printer.
+      await printerService.unbindPrinter();
+
+      // 1. BIND / HARDWARE VERIFICATION
+      if (Platform.OS === 'android') {
         try {
-          const result = await NativeModules.PrinterModule.verifyHardware(device.address, targetMode);
-          const status_code = typeof result === 'string' ? result : result?.status || 'UNREACHABLE';
-          
+          const status_code = await printerService.bindPrinter(cleanAddress, targetMode);
+
           if (status_code === 'NO_BLUETOOTH' && targetMode === 'Bluetooth') {
             Alert.alert('Bluetooth Disabled', 'Please enable Bluetooth and try again.');
             setStatus('bluetooth_off');
             return;
           }
-          
-          if (status_code === 'UNREACHABLE') {
-            Alert.alert('Printer Not Found', `Could not reach printer at ${device.address} via ${targetMode}.`);
-            setStatus('failed');
-            return;
-          }
-          
-          if (status_code !== 'SUCCESS') {
+
+          const failureMessage = verificationFailureMessage(status_code, targetMode);
+          if (failureMessage) {
+            Alert.alert('Printer Connection Failed', failureMessage);
             setStatus('failed');
             return;
           }
@@ -390,9 +500,8 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
       }
 
       // 2. PROCEED ONLY ON SUCCESS
-      const cleanAddress = device.address.replace(/^BT:|^TCP:|^USB:/, '');
-      const cleanDevice = { ...device, address: cleanAddress, printMode: targetMode };
 
+      activePrinterRef.current = cleanDevice;
       setConnectedDevice(cleanDevice);
       setStatus('connected');
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(cleanDevice));
@@ -450,6 +559,12 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
   };
 
   const disconnect = async () => {
+    try {
+      await printerService.unbindPrinter();
+    } catch (error) {
+      console.warn('[PrinterContext] unbind error:', error);
+    }
+    activePrinterRef.current = null;
     setConnectedDevice(null);
     setStatus('disconnected');
     await AsyncStorage.removeItem(STORAGE_KEY);
@@ -500,7 +615,11 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
     setIsPrinting(true);
     try {
       return await printerService.printReceipt(
-        { address: device.address, name: device.name },
+        {
+          address: device.address,
+          name: device.name,
+          printMode: device.printMode || connectionMode
+        } as any,
         testData
       );
     } finally {

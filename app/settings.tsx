@@ -33,6 +33,49 @@ import Colors from '@/constants/colors';
 
 const C = Colors.dark;
 
+/**
+ * Verification failures are not all pairing problems. A bonded printer can
+ * fail because it is BLE-only, lacks Bluetooth Classic SPP, timed out, or
+ * rejected the RFCOMM connection. Show the real reason instead of sending the
+ * user to Android Bluetooth settings for every failure.
+ */
+function printerStatusAlert(code: string): { title: string; message: string; pair?: boolean } | null {
+  switch (code) {
+    case 'SUCCESS':
+      return null;
+    case 'BONDING_REQUIRED':
+      return {
+        title: 'Printer not paired',
+        message: 'This printer is not paired yet. Pair it in Android Bluetooth settings, then try again.',
+        pair: true,
+      };
+    case 'NO_BLUETOOTH':
+      return { title: 'Bluetooth is off', message: 'Enable Bluetooth on this device, then try again.' };
+    case 'NO_PERMISSION':
+      return {
+        title: 'Permission required',
+        message: 'Allow the Nearby Devices permission for this app in Android Settings, then try again.',
+      };
+    case 'BLE_ONLY_UNSUPPORTED':
+    case 'UNSUPPORTED_PRINTER':
+      return {
+        title: 'Printer not supported',
+        message: 'This printer only supports Bluetooth Low Energy. Printing requires a thermal printer with Bluetooth Classic (SPP) and ESC/POS support.',
+      };
+    case 'INVALID_DEVICE':
+      return { title: 'Invalid address', message: 'Check the printer MAC address and try again.' };
+    case 'SPP_CONNECT_FAILED':
+    case 'TIMEOUT':
+    case 'CONNECTION_FAILED':
+    case 'UNREACHABLE':
+    default:
+      return {
+        title: 'Connection failed',
+        message: 'The printer is paired but did not accept a Bluetooth SPP connection. Check that it supports ESC/POS over Bluetooth Classic, is powered on, and is not connected to another device.',
+      };
+  }
+}
+
 function EditPrinterView({ onBack }: { onBack: () => void }) {
   const insets = useSafeAreaInsets();
   const { shopId } = useAuth();
@@ -95,7 +138,11 @@ function EditPrinterView({ onBack }: { onBack: () => void }) {
           setStyledHeader(design.styled_header ?? false);
           setCashDrawer(design.cash_drawer ?? false);
           if (design.print_mode) setPrintMode(design.print_mode);
-          if (design.extra_space) setExtraSpace(design.extra_space);
+          if (design.extra_space) {
+            const mm = Number.parseFloat(design.extra_space);
+            const safe = Number.isFinite(mm) ? Math.min(Math.max(mm, 10), 20) : 10;
+            setExtraSpace(`${safe}mm`);
+          }
           if (design.drawer_cmds) setDrawerCmds(design.drawer_cmds);
         }
       } catch {}
@@ -115,14 +162,17 @@ function EditPrinterView({ onBack }: { onBack: () => void }) {
         try {
           const result = await NativeModules.PrinterModule.verifyHardware(targetDevice.address, targetDevice.printMode || 'Bluetooth');
           const status_code = typeof result === 'string' ? result : result?.status || 'UNREACHABLE';
-          if (status_code === 'BONDING_REQUIRED' || status_code === 'UNREACHABLE' || status_code === 'NO_BLUETOOTH') {
+          const failure = printerStatusAlert(status_code);
+          if (failure) {
             Alert.alert(
-              'Printer is not paired',
-              'Click OK to go to device settings to pair the printer.',
-              [
-                { text: 'Cancel', style: 'cancel' },
-                { text: 'OK', onPress: () => openSettings() }
-              ]
+              failure.title,
+              failure.message,
+              failure.pair
+                ? [
+                    { text: 'Cancel', style: 'cancel' },
+                    { text: 'Open settings', onPress: () => openSettings() }
+                  ]
+                : [{ text: 'OK', style: 'cancel' }]
             );
           }
         } catch { }
@@ -198,17 +248,20 @@ function EditPrinterView({ onBack }: { onBack: () => void }) {
         const result = await NativeModules.PrinterModule.verifyHardware(targetDevice.address, targetDevice.printMode || 'Bluetooth');
         const status_code = typeof result === 'string' ? result : result?.status || 'UNREACHABLE';
         
-        if (status_code === 'BONDING_REQUIRED' || status_code === 'UNREACHABLE' || status_code === 'NO_BLUETOOTH') {
+        const failure = printerStatusAlert(status_code);
+        if (failure) {
           Alert.alert(
-            'Printer is not paired',
-            'Click OK to go to device settings to pair the printer.',
-            [
-              { text: 'Cancel', style: 'cancel', onPress: () => setTesting(false) },
-              { text: 'OK', onPress: () => {
-                setTesting(false);
-                openSettings();
-              }}
-            ]
+            failure.title,
+            failure.message,
+            failure.pair
+              ? [
+                  { text: 'Cancel', style: 'cancel', onPress: () => setTesting(false) },
+                  { text: 'Open settings', onPress: () => {
+                    setTesting(false);
+                    openSettings();
+                  }}
+                ]
+              : [{ text: 'OK', onPress: () => setTesting(false) }]
           );
           return;
         }
@@ -277,14 +330,14 @@ function EditPrinterView({ onBack }: { onBack: () => void }) {
           </View>
 
           <View style={styles.editRow}>
-            <Text style={[styles.editLabel, { color: '#546e7a' }]}>Extra space for receipt edge</Text>
+            <Text style={[styles.editLabel, { color: '#546e7a' }]}>Gap between receipts</Text>
             <Pressable style={[styles.editDropdown, { borderBottomColor: '#b0bec5' }]} onPress={() => setShowExtraSpaceDropdown(!showExtraSpaceDropdown)}>
               <Text style={[styles.editValue, { color: '#37474f' }]}>{extraSpace}</Text>
               <Ionicons name={showExtraSpaceDropdown ? 'chevron-up' : 'chevron-down'} size={16} color="#78909c" />
             </Pressable>
             {showExtraSpaceDropdown && (
               <View style={styles.dropdownList}>
-                {['0mm', '5mm', '10mm', '15mm', '20mm'].map(opt => (
+                {['10mm', '15mm', '20mm'].map(opt => (
                   <Pressable 
                     key={opt} 
                     style={[styles.dropdownItem, extraSpace === opt && styles.dropdownItemActive]}

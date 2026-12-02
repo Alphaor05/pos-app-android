@@ -18,9 +18,22 @@ export const printerService = {
             });
 
             // Build the formatted ESC/POS string from the offline DB design
-            const { formattedText, widthMM, charsPerLine, openCashDrawer, drawerCmds, printMode } = await buildReceipt(data);
+            const { formattedText, widthMM, charsPerLine, openCashDrawer, drawerCmds, printMode, feedPaperMM } = await buildReceipt(data);
 
-            console.log(`[PrinterService] Sending to printer (${widthMM}mm, ${charsPerLine} chars, mode: ${printMode})...`);
+            console.log(`[PrinterService] Sending to printer (${widthMM}mm, ${charsPerLine} chars, mode: ${printMode}, feed: ${feedPaperMM}mm)...`);
+
+            // Tell the native printer how far to feed before cutting. Old app
+            // builds don't expose this method, so printing still works there
+            // using their built-in feed instead of failing.
+            const setFeedPaperMM = NativeModules.PrinterModule?.setFeedPaperMM;
+            if (typeof setFeedPaperMM === 'function') {
+                try {
+                    await setFeedPaperMM(feedPaperMM);
+                } catch (error) {
+                    console.warn('[PrinterService] Could not set paper feed distance:', error);
+                }
+            }
+
             const result = await NativeModules.PrinterModule.printRawText(
                 formattedText,
                 device.address,
@@ -28,7 +41,10 @@ export const printerService = {
                 charsPerLine,
                 openCashDrawer || false,
                 drawerCmds || '1B,70,00,3C,FF',
-                device.printMode || printMode || 'Bluetooth'
+                // device.printMode is the connection transport (Bluetooth/USB/Network).
+                // `printMode` from the receipt design is a rendering mode
+                // (Text/Image) and must never be passed as a connection mode.
+                device.printMode || 'Bluetooth'
             );
 
             const success = typeof result === 'boolean' ? result : result?.success || false;
@@ -45,6 +61,65 @@ export const printerService = {
         } catch (error) {
             console.error('[PrinterService] Native bridge error:', { error: String(error), device: device.address });
             return false;
+        }
+    },
+
+    /** Keep a persistent SPP connection to the selected Bluetooth printer. */
+    async bindPrinter(address: string, mode: string = 'Bluetooth'): Promise<string> {
+        try {
+            const module = NativeModules.PrinterModule;
+            if (!module) return 'UNREACHABLE';
+
+            if (mode === 'Bluetooth' && typeof module.bindPrinter === 'function') {
+                const result = await module.bindPrinter(address, mode);
+                return typeof result === 'string' ? result : result?.status || 'UNREACHABLE';
+            }
+
+            // Older APKs do not expose binding: verify instead, but there is no
+            // persistent socket to keep alive on those builds.
+            if (typeof module.verifyHardware === 'function') {
+                const result = await module.verifyHardware(address, mode);
+                return typeof result === 'string' ? result : result?.status || 'UNREACHABLE';
+            }
+            return 'UNREACHABLE';
+        } catch (error) {
+            console.error('[PrinterService] bindPrinter error:', error);
+            return 'UNREACHABLE';
+        }
+    },
+
+    async isPrinterBound(address: string, mode: string = 'Bluetooth'): Promise<boolean> {
+        try {
+            const module = NativeModules.PrinterModule;
+            if (!module || typeof module.isPrinterBound !== 'function') return false;
+            return Boolean(await module.isPrinterBound(address, mode));
+        } catch (error) {
+            console.warn('[PrinterService] isPrinterBound error:', error);
+            return false;
+        }
+    },
+
+    async unbindPrinter(): Promise<void> {
+        try {
+            const module = NativeModules.PrinterModule;
+            if (module && typeof module.unbindPrinter === 'function') {
+                await module.unbindPrinter();
+            }
+        } catch (error) {
+            console.warn('[PrinterService] unbindPrinter error:', error);
+        }
+    },
+
+    async isBluetoothEnabled(): Promise<boolean> {
+        try {
+            const module = NativeModules.PrinterModule;
+            // Older APKs have no bridge method; assume Bluetooth is available
+            // and let native verification report NO_BLUETOOTH if it is not.
+            if (!module || typeof module.isBluetoothEnabled !== 'function') return true;
+            return Boolean(await module.isBluetoothEnabled());
+        } catch (error) {
+            console.warn('[PrinterService] isBluetoothEnabled error:', error);
+            return true;
         }
     },
 

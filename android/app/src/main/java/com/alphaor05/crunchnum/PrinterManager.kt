@@ -37,11 +37,170 @@ class PrinterManager(private val context: Context) {
 
     private var activeConnection: com.dantsu.escposprinter.connection.DeviceConnection? = null
     private var activeSocket: BluetoothSocket? = null
+
+    /** Persistent SPP connection kept open for the currently selected printer. */
+    private var boundConnection: com.dantsu.escposprinter.connection.DeviceConnection? = null
+    private var boundIdentifier: String? = null
+    private var boundMode: String? = null
+    private val printerLock = Any()
+
     private var discoveryReceiver: BroadcastReceiver? = null
     private var usbReceiver: BroadcastReceiver? = null
     private var bluetoothStateReceiver: BroadcastReceiver? = null
     
     private val ACTION_USB_PERMISSION = "com.alphaor05.crunchnum.USB_PERMISSION"
+
+    /**
+     * DantSu's BluetoothConnection picks the first UUID advertised by the
+     * device unless the standard SPP UUID happens to be in the list. Dual-mode
+     * and BLE-first printers often advertise a vendor/BLE service UUID first,
+     * so the library opens RFCOMM with the wrong service and fails even though
+     * the printer is paired and supports SPP. Force the standard SPP UUID.
+     */
+    private class SppBluetoothConnection(device: BluetoothDevice) : BluetoothConnection(device) {
+        private var useStandardSppUuid = true
+
+        override fun getDeviceUUID(): UUID =
+            if (useStandardSppUuid) UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
+            else super.getDeviceUUID()
+
+        /** Try standard SPP first, then the printer's advertised UUID. */
+        @Throws(com.dantsu.escposprinter.exceptions.EscPosConnectionException::class)
+        override fun connect(): BluetoothConnection {
+            return try {
+                super.connect()
+            } catch (e: com.dantsu.escposprinter.exceptions.EscPosConnectionException) {
+                if (!useStandardSppUuid) throw e
+                disconnect()
+                useStandardSppUuid = false
+                super.connect()
+            }
+        }
+    }
+
+    /**
+     * Distance in millimetres to feed the paper after the last printed line and
+     * before the cutter fires. This is the blank gap between receipts, so it is
+     * kept small (10mm) instead of the printer library's 20mm default.
+     */
+    private var feedPaperMM: Float = 10f
+
+    fun setFeedPaperMM(mm: Float) {
+        feedPaperMM = mm.coerceIn(10f, 20f)
+    }
+
+    private fun normalizeAddress(identifier: String): String =
+        identifier.uppercase(Locale.ROOT).replace("BT:", "").trim()
+
+    private fun normalizedMode(printMode: String): String =
+        if (printMode.isBlank()) "Bluetooth" else printMode
+
+    private fun boundConnectionFor(address: String, mode: String): DeviceConnection? {
+        val connection = boundConnection ?: return null
+        return if (boundIdentifier == address &&
+            boundMode.equals(mode, ignoreCase = true) &&
+            connection.isConnected
+        ) connection else null
+    }
+
+    /** Must be called while holding [printerLock]. */
+    private fun releaseBoundConnectionLocked() {
+        val connection = boundConnection
+        boundConnection = null
+        boundIdentifier = null
+        boundMode = null
+        if (activeConnection === connection) activeConnection = null
+        if (connection != null) {
+            try {
+                connection.disconnect()
+            } catch (e: Exception) {
+                // Socket may already be closed.
+            }
+        }
+    }
+
+    private fun statusForBuildError(e: IllegalStateException): String = when (e.message) {
+        "BLUETOOTH_OFF" -> "NO_BLUETOOTH"
+        "INVALID_DEVICE" -> "INVALID_DEVICE"
+        "BONDING_REQUIRED" -> "BONDING_REQUIRED"
+        "NO_PERMISSION" -> "NO_PERMISSION"
+        "BLE_ONLY" -> "BLE_ONLY_UNSUPPORTED"
+        else -> "UNREACHABLE"
+    }
+
+    private fun statusForConnectError(e: Exception, mode: String): String {
+        val message = e.message.orEmpty()
+        return when {
+            e is SecurityException -> "NO_PERMISSION"
+            message.startsWith("TIMEOUT", ignoreCase = true) -> "TIMEOUT"
+            mode.equals("Bluetooth", ignoreCase = true) ||
+                mode.equals("Text", ignoreCase = true) ||
+                mode.equals("Image", ignoreCase = true) -> "SPP_CONNECT_FAILED"
+            else -> "UNREACHABLE"
+        }
+    }
+
+    /**
+     * Keep a single SPP socket open for the selected printer. Print, drawer and
+     * verification jobs reuse this connection instead of opening a second one,
+     * which many thermal printers reject.
+     */
+    fun bindPrinter(identifier: String, printMode: String = "Bluetooth"): String {
+        val mode = normalizedMode(printMode)
+        if (!mode.equals("Bluetooth", ignoreCase = true)) return "UNSUPPORTED_BINDING"
+
+        val address = normalizeAddress(identifier)
+        if (address.isEmpty()) return "INVALID_DEVICE"
+        if (!isBluetoothEnabled()) return "NO_BLUETOOTH"
+
+        synchronized(printerLock) {
+            val current = boundConnection
+            if (current != null &&
+                boundIdentifier == address &&
+                boundMode.equals(mode, ignoreCase = true) &&
+                current.isConnected
+            ) {
+                Log.d(TAG, "Printer already bound: $address")
+                return "SUCCESS"
+            }
+
+            releaseBoundConnectionLocked()
+            val connection = try {
+                buildConnection(address, mode)
+            } catch (e: IllegalStateException) {
+                return statusForBuildError(e)
+            }
+
+            return try {
+                withPrintTimeout { connection.connect() }
+                boundConnection = connection
+                boundIdentifier = address
+                boundMode = mode
+                Log.i(TAG, "Bound printer: $address ($mode)")
+                "SUCCESS"
+            } catch (e: Exception) {
+                try {
+                    connection.disconnect()
+                } catch (ignored: Exception) {
+                    // Socket may already be closed.
+                }
+                val status = statusForConnectError(e, mode)
+                Log.w(TAG, "Binding failed for $address: $status (${e.message})")
+                status
+            }
+        }
+    }
+
+    fun isPrinterBound(identifier: String, printMode: String = "Bluetooth"): Boolean {
+        val address = normalizeAddress(identifier)
+        val mode = normalizedMode(printMode)
+        return synchronized(printerLock) { boundConnectionFor(address, mode) != null }
+    }
+
+    fun unbindPrinter() {
+        synchronized(printerLock) { releaseBoundConnectionLocked() }
+        Log.d(TAG, "Printer binding released")
+    }
 
     /**
      * Print raw formatted text to the thermal printer.
@@ -52,10 +211,13 @@ class PrinterManager(private val context: Context) {
         
         try {
             if (identifier.isEmpty()) return Pair(false, "INVALID_DEVICE")
+            val address = normalizeAddress(identifier)
+            val mode = normalizedMode(printMode)
             cleanup()
 
-            val connection: DeviceConnection = try {
-                buildConnection(identifier, printMode)
+            val bound = synchronized(printerLock) { boundConnectionFor(address, mode) }
+            val connection: DeviceConnection = if (bound != null) bound else try {
+                buildConnection(address, mode)
             } catch (e: IllegalStateException) {
                 return when (e.message) {
                     "BLUETOOTH_OFF" -> Pair(false, "BLUETOOTH_OFF")
@@ -63,33 +225,42 @@ class PrinterManager(private val context: Context) {
                     "BONDING_REQUIRED" -> {
                         // For printRawText, we trigger the bond process automatically
                         val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-                        val cleanAddress = identifier.uppercase().replace("BT:", "").trim()
-                        btManager?.adapter?.getRemoteDevice(cleanAddress)?.createBond()
+                        try {
+                            btManager?.adapter?.getRemoteDevice(address)?.createBond()
+                        } catch (security: SecurityException) {
+                            return Pair(false, "NO_PERMISSION")
+                        }
                         Pair(false, "PAIRING_IN_PROGRESS")
                     }
                     "NO_PERMISSION" -> Pair(false, "NO_PERMISSION")
+                    "BLE_ONLY" -> Pair(false, "UNSUPPORTED_PRINTER")
                     else -> Pair(false, "CONNECTION_FAILED")
                 }
             }
 
             return try {
                 withPrintTimeout {
-                    activeConnection = connection // Fix 1: Set BEFORE connect()
-                    connection.connect()
-                    val printer = EscPosPrinter(connection, 203, printerWidthMM, charactersPerLine)
-                    printer.printFormattedTextAndCut(formattedText)
-                    if (openCashDrawer) {
-                        try {
-                            val cmdBytes = parseDrawerCmds(drawerCmds)
-                            connection.write(cmdBytes)
-                            connection.send()
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Failed to open drawer", e)
+                    synchronized(printerLock) {
+                        activeConnection = connection // Set BEFORE connect()
+                        connection.connect()
+                        val printer = EscPosPrinter(connection, 203, printerWidthMM, charactersPerLine)
+                        printer.printFormattedTextAndCut(formattedText, feedPaperMM)
+                        if (openCashDrawer) {
+                            try {
+                                val cmdBytes = parseDrawerCmds(drawerCmds)
+                                connection.write(cmdBytes)
+                                connection.send()
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Failed to open drawer", e)
+                            }
                         }
                     }
                 }
                 Pair(true, "SUCCESS")
             } catch (e: Exception) {
+                synchronized(printerLock) {
+                    if (boundIdentifier == address) releaseBoundConnectionLocked()
+                }
                 Log.e(TAG, "Print operation failed: ${e.message}")
                 Pair(false, "PRINT_ERROR:${e.message}")
             }
@@ -132,31 +303,40 @@ class PrinterManager(private val context: Context) {
         Log.i(TAG, "Opening cash drawer via $printMode printer $identifier...")
         
         try {
+            val address = normalizeAddress(identifier)
+            val mode = normalizedMode(printMode)
             cleanup()
             val openCommand = parseDrawerCmds(drawerCmdsHex)
-            
-            val connection: DeviceConnection = try {
-                buildConnection(identifier, printMode)
+
+            val bound = synchronized(printerLock) { boundConnectionFor(address, mode) }
+            val connection: DeviceConnection = if (bound != null) bound else try {
+                buildConnection(address, mode)
             } catch (e: IllegalStateException) {
                 return when (e.message) {
                     "BLUETOOTH_OFF" -> Pair(false, "BLUETOOTH_OFF")
                     "INVALID_DEVICE" -> Pair(false, "INVALID_DEVICE")
                     "BONDING_REQUIRED" -> Pair(false, "BONDING_REQUIRED")
                     "NO_PERMISSION" -> Pair(false, "NO_PERMISSION")
+                    "BLE_ONLY" -> Pair(false, "UNSUPPORTED_PRINTER")
                     else -> Pair(false, "CONNECTION_FAILED")
                 }
             }
 
             return try {
                 withPrintTimeout {
-                    activeConnection = connection
-                    connection.connect()
-                    connection.write(openCommand)
-                    connection.send()
-                    Thread.sleep(100)
+                    synchronized(printerLock) {
+                        activeConnection = connection
+                        connection.connect()
+                        connection.write(openCommand)
+                        connection.send()
+                        Thread.sleep(100)
+                    }
                 }
                 Pair(true, "SUCCESS")
             } catch (e: Exception) {
+                synchronized(printerLock) {
+                    if (boundIdentifier == address) releaseBoundConnectionLocked()
+                }
                 Log.e(TAG, "Drawer kick failed: ${e.message}")
                 Pair(false, "KICK_FAILED")
             } finally {
@@ -174,36 +354,43 @@ class PrinterManager(private val context: Context) {
      */
     fun verifyHardware(identifier: String, printMode: String = "Bluetooth"): String {
         Log.d(TAG, "Verifying hardware: $identifier (Mode: $printMode)")
-        
+
         try {
+            val address = normalizeAddress(identifier)
+            val mode = normalizedMode(printMode)
             cleanup()
-            val connection: DeviceConnection = try {
-                buildConnection(identifier, printMode)
+
+            val bound = synchronized(printerLock) { boundConnectionFor(address, mode) }
+            val connection: DeviceConnection = if (bound != null) bound else try {
+                buildConnection(address, mode)
             } catch (e: IllegalStateException) {
-                return when (e.message) {
-                    "BLUETOOTH_OFF" -> "NO_BLUETOOTH"
-                    "INVALID_DEVICE" -> "INVALID_DEVICE"
-                    "BONDING_REQUIRED" -> "BONDING_REQUIRED"
-                    "NO_PERMISSION" -> "NO_PERMISSION"
-                    else -> "UNREACHABLE"
-                }
+                return statusForBuildError(e)
             }
 
             return try {
-                withPrintTimeout { 
-                    activeConnection = connection
-                    connection.connect() 
+                withPrintTimeout {
+                    synchronized(printerLock) {
+                        activeConnection = connection
+                        connection.connect()
+                    }
                 }
                 "SUCCESS"
             } catch (e: Exception) {
-                Log.w(TAG, "Verification failed for $identifier: ${e.message}")
-                "UNREACHABLE"
+                synchronized(printerLock) {
+                    if (boundIdentifier == address) releaseBoundConnectionLocked()
+                }
+                // A paired printer can still fail SPP/RFCOMM or ESC/POS. Never
+                // collapse that into a pairing error — the UI used it to jump
+                // to Bluetooth settings even though the printer was bonded.
+                val code = statusForConnectError(e, mode)
+                Log.w(TAG, "Verification failed for $address: $code (${e.message})")
+                code
             } finally {
                 cleanup()
             }
         } catch (e: Exception) {
             Log.e(TAG, "Verify error", e)
-            return "UNREACHABLE"
+            return if (e is SecurityException) "NO_PERMISSION" else "UNREACHABLE"
         }
     }
 
@@ -289,28 +476,52 @@ class PrinterManager(private val context: Context) {
     }
 
     /**
+     * Build a Bluetooth connection that always uses the SPP service UUID.
+     * BLE-only printers are reported explicitly instead of being mislabelled
+     * as "not paired" after an RFCOMM connect failure.
+     */
+    @Throws(IllegalStateException::class)
+    private fun bluetoothConnection(device: BluetoothDevice): DeviceConnection {
+        if (device.type == BluetoothDevice.DEVICE_TYPE_LE) {
+            val hasSpp = try {
+                device.uuids?.any {
+                    it.uuid.toString().equals(SPP_UUID, ignoreCase = true)
+                } == true
+            } catch (e: SecurityException) {
+                throw IllegalStateException("NO_PERMISSION")
+            }
+            if (!hasSpp) throw IllegalStateException("BLE_ONLY")
+        }
+        return SppBluetoothConnection(device)
+    }
+
+    /**
      * Centralized connection builder to eliminate copy-paste drift.
      * Handles MAC cleaning, bond-state checks, and safe port parsing.
      */
     @Throws(IllegalStateException::class)
     private fun buildConnection(identifier: String, printMode: String): DeviceConnection {
-        return when (printMode.uppercase()) {
+        return when (printMode.uppercase(Locale.ROOT)) {
             "BLUETOOTH" -> {
                 if (!isBluetoothEnabled()) throw IllegalStateException("BLUETOOTH_OFF")
                 val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
                 val adapter = btManager?.adapter ?: throw IllegalStateException("BLUETOOTH_OFF")
                 
-                val cleanAddress = identifier.uppercase().replace("BT:", "").trim()
+                val cleanAddress = identifier.uppercase(Locale.ROOT).replace("BT:", "").trim()
                 val device = try {
                     adapter.getRemoteDevice(cleanAddress)
                 } catch (e: IllegalArgumentException) {
                     throw IllegalStateException("INVALID_DEVICE")
                 }
                 
-                if (device.bondState != BluetoothDevice.BOND_BONDED) {
-                    throw IllegalStateException("BONDING_REQUIRED")
+                try {
+                    if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                        throw IllegalStateException("BONDING_REQUIRED")
+                    }
+                } catch (e: SecurityException) {
+                    throw IllegalStateException("NO_PERMISSION")
                 }
-                BluetoothConnection(device)
+                bluetoothConnection(device)
             }
             "USB" -> {
                 val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
@@ -333,13 +544,20 @@ class PrinterManager(private val context: Context) {
                 TcpConnection(ip, port)
             }
             else -> {
-                // Fallback: treat as Bluetooth MAC for backward compatibility (Fix 5)
+                // Fallback: treat as Bluetooth MAC for backward compatibility.
+                // This also covers the receipt design's "Text"/"Image" setting,
+                // which is a rendering mode and not a connection transport.
                 val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
                 val adapter = btManager?.adapter ?: throw IllegalStateException("BLUETOOTH_OFF")
-                val device = try { adapter.getRemoteDevice(identifier) }
+                val cleanAddress = identifier.uppercase(Locale.ROOT).replace("BT:", "").trim()
+                val device = try { adapter.getRemoteDevice(cleanAddress) }
                 catch (e: IllegalArgumentException) { throw IllegalStateException("INVALID_DEVICE") }
-                if (device.bondState != BluetoothDevice.BOND_BONDED) throw IllegalStateException("BONDING_REQUIRED")
-                BluetoothConnection(device)
+                try {
+                    if (device.bondState != BluetoothDevice.BOND_BONDED) throw IllegalStateException("BONDING_REQUIRED")
+                } catch (e: SecurityException) {
+                    throw IllegalStateException("NO_PERMISSION")
+                }
+                bluetoothConnection(device)
             }
         }
     }
@@ -369,7 +587,11 @@ class PrinterManager(private val context: Context) {
 
     fun cleanup() {
         try {
-            activeConnection?.disconnect()
+            // A bound connection is intentionally long-lived. Only transient
+            // print/verify sockets are closed after each job.
+            if (activeConnection != null && activeConnection !== boundConnection) {
+                activeConnection?.disconnect()
+            }
             activeSocket?.close()
         } catch (e: Exception) {
             // Sockets are often already closed
@@ -526,12 +748,20 @@ class PrinterManager(private val context: Context) {
         val filter = IntentFilter()
         filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-        
+        filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+        filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+
         bluetoothStateReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 val action = intent.action
                 Log.d(TAG, "Bluetooth Broadcast Received: $action")
-                
+
+                val device: BluetoothDevice? = try {
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                } catch (e: SecurityException) {
+                    null
+                }
+
                 when (action) {
                     BluetoothAdapter.ACTION_STATE_CHANGED -> {
                         val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
@@ -542,9 +772,8 @@ class PrinterManager(private val context: Context) {
                             .emit("onBluetoothStatusChanged", map)
                     }
                     BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
-                        val device: BluetoothDevice? = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                         val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
-                        
+
                         if (bondState == BluetoothDevice.BOND_BONDED) {
                             device?.let {
                                 Log.i(TAG, "Bonding successful for: " + it.address)
@@ -557,10 +786,31 @@ class PrinterManager(private val context: Context) {
                             }
                         }
                     }
+                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                        device?.let {
+                            val map = com.facebook.react.bridge.Arguments.createMap()
+                            map.putString("status", "CONNECTED")
+                            map.putString("address", it.address)
+                            reactContext
+                                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                                .emit("onBluetoothStatusChanged", map)
+                        }
+                    }
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                        device?.let {
+                            val map = com.facebook.react.bridge.Arguments.createMap()
+                            map.putString("status", "DISCONNECTED")
+                            map.putString("address", it.address)
+                            reactContext
+                                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                                .emit("onBluetoothStatusChanged", map)
+                        }
+                    }
                 }
             }
         }
-        context.registerReceiver(bluetoothStateReceiver, filter)
+        val flags = if (android.os.Build.VERSION.SDK_INT >= 34) Context.RECEIVER_EXPORTED else 0
+        context.registerReceiver(bluetoothStateReceiver, filter, flags)
     }
 
     fun unregisterBluetoothReceivers() {

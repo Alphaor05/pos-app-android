@@ -67,6 +67,24 @@ const DEFAULT_DESIGN: Omit<ReceiptDesignRecord, 'id' | 'shop_id'> = {
   receipt_size: '58mm',
 };
 
+/**
+ * Paper fed after the last printed line, before the cutter fires. This is the
+ * visible gap between one receipt and the next, so it should only be as large
+ * as the cutter needs.
+ *
+ * The printer library defaults to 20mm; trailing blank text lines are dropped
+ * by its parser, so that 20mm was the entire gap. 10mm clears the cutter on
+ * common 58mm/80mm printers while halving the blank paper per receipt.
+ */
+const MIN_FEED_MM = 10;
+const MAX_FEED_MM = 20;
+
+function resolveFeedPaperMM(extraSpace?: string | null): number {
+  const parsed = extraSpace ? Number.parseFloat(extraSpace) : NaN;
+  if (!Number.isFinite(parsed)) return MIN_FEED_MM;
+  return Math.min(Math.max(parsed, MIN_FEED_MM), MAX_FEED_MM);
+}
+
 // ─── Core Builder ──────────────────────────────────────────────────────────────
 
 export async function buildReceipt(payload: ReceiptPayload): Promise<{
@@ -76,6 +94,7 @@ export async function buildReceipt(payload: ReceiptPayload): Promise<{
   openCashDrawer?: boolean;
   drawerCmds?: string;
   printMode?: string;
+  feedPaperMM: number;
 }> {
   // 1. Load design from offline DB (falls back to default if not found)
   let design: Omit<ReceiptDesignRecord, 'id' | 'shop_id'> = DEFAULT_DESIGN;
@@ -172,17 +191,9 @@ export async function buildReceipt(payload: ReceiptPayload): Promise<{
     });
   }
 
-  // Trailing feed for clean cut based on extra_space
-  let emptyLines = 3; // default for 10mm
-  if (design.extra_space === '0mm') emptyLines = 0;
-  else if (design.extra_space === '5mm') emptyLines = 1;
-  else if (design.extra_space === '10mm') emptyLines = 3;
-  else if (design.extra_space === '15mm') emptyLines = 4;
-  else if (design.extra_space === '20mm') emptyLines = 6;
-
-  for (let i = 0; i < emptyLines; i++) {
-    lines.push('');
-  }
+  // Paper feed before the cut. The parser drops trailing blank text lines, so
+  // the distance has to be handed to the native printer call explicitly.
+  const feedPaperMM = resolveFeedPaperMM(design.extra_space);
 
   return {
     formattedText: lines.join('\n'),
@@ -190,6 +201,7 @@ export async function buildReceipt(payload: ReceiptPayload): Promise<{
     charsPerLine: lineWidth,
     openCashDrawer: !!design.cash_drawer,
     drawerCmds: design.drawer_cmds || '1B,70,00,3C,FF',
-    printMode: design.print_mode || 'Text'
+    printMode: design.print_mode || 'Text',
+    feedPaperMM
   };
 }
