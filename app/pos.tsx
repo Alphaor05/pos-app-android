@@ -181,7 +181,7 @@ async function fetchProductsFromSupabase(shopId: string | null): Promise<Product
   let finalProducts = merged as Product[];
   try {
     const { getPendingDeductions, bulkAddProducts } = await import('@/lib/offlineDb');
-    const pendingDeductions = await getPendingDeductions();
+    const pendingDeductions = await getPendingDeductions(shopId);
 
     finalProducts = merged.map(p => {
       const pendingQty = pendingDeductions[p.id] || 0;

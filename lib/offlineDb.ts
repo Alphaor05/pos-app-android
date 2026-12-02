@@ -1396,12 +1396,19 @@ export async function updateMessageSyncProgress(id: string, attempts: number, er
 
 /**
  * Calculates total quantity sold per product for all un-synced sales.
+ * When shopId is provided, only counts sales that belong to that shop or have
+ * no shop id; sales explicitly assigned to a different shop are skipped.
  */
-export async function getPendingDeductions(): Promise<Record<string, number>> {
+export async function getPendingDeductions(shopId?: string | null): Promise<Record<string, number>> {
   const pending = await getPendingSales();
   const deductions: Record<string, number> = {};
-  
+
   for (const sale of pending) {
+    if (shopId) {
+      const saleShopId = sale.data?.shopId ?? sale.data?.shop_id;
+      if (saleShopId && saleShopId !== shopId) continue;
+    }
+
     const items = sale.data?.items;
     if (Array.isArray(items)) {
       for (const item of items) {
@@ -1413,7 +1420,7 @@ export async function getPendingDeductions(): Promise<Record<string, number>> {
       }
     }
   }
-  
+
   return deductions;
 }
 
