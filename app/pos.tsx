@@ -1147,8 +1147,16 @@ export default function POSScreen() {
           ) : fetchError ? (
             <View style={styles.centerState}>
               <MaterialCommunityIcons name="alert-circle-outline" size={s(44)} color={C.danger} />
-              <Text style={styles.stateText}>Failed to load products</Text>
-              <Text style={styles.stateSubText}>{(fetchError as Error).message}</Text>
+              <Text style={styles.stateText}>
+                {(fetchError as Error).message === 'No cached products available offline'
+                  ? 'No products downloaded yet'
+                  : 'Failed to load products'}
+              </Text>
+              <Text style={styles.stateSubText}>
+                {(fetchError as Error).message === 'No cached products available offline'
+                  ? 'Connect to the internet once to download the catalog.'
+                  : (fetchError as Error).message}
+              </Text>
               <Pressable style={styles.retryBtn} onPress={() => refetch()}>
                 <Feather name="refresh-cw" size={s(14)} color={C.accent} />
                 <Text style={styles.retryBtnText}>Retry</Text>
