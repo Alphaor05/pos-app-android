@@ -1424,6 +1424,83 @@ export async function getPendingDeductions(shopId?: string | null): Promise<Reco
   return deductions;
 }
 
+// TODO(TEMPORARY): remove products-sync debug helpers after offline stock issue is diagnosed.
+export async function countLocalProducts(shopId?: string | null): Promise<{ products: number; stockRows: number }> {
+  if (Platform.OS === 'web') return { products: 0, stockRows: 0 };
+  const localDb = getDb();
+  if (!localDb) return { products: 0, stockRows: 0 };
+
+  try {
+    const where = shopId ? 'WHERE shop_id = ?' : 'WHERE shop_id IS NULL';
+    const params = shopId ? [shopId] : [];
+    const productsRow = await localDb.getFirstAsync(
+      `SELECT COUNT(*) AS n FROM products ${where};`,
+      params
+    ) as any;
+    const stockRow = await localDb.getFirstAsync(
+      `SELECT COUNT(*) AS n FROM products ${where} AND in_stock IS NOT NULL;`,
+      params
+    ) as any;
+    return {
+      products: Number(productsRow?.n ?? 0),
+      stockRows: Number(stockRow?.n ?? 0),
+    };
+  } catch (e) {
+    console.warn('[OfflineDB] countLocalProducts error:', e);
+    return { products: 0, stockRows: 0 };
+  }
+}
+
+// TODO(TEMPORARY): remove products-sync debug log storage after offline stock issue is diagnosed.
+const TEMP_PRODUCTS_SYNC_DEBUG_KEY = 'temp_products_sync_debug_v1';
+
+export type ProductsSyncDebugEntry = {
+  timestamp: string;
+  shopId: string | null;
+  rowsFetched: number;
+  pageCount: number;
+  cursorBefore: null;
+  cursorAfter: null;
+  localProductCount: number;
+  localStockRowCount: number;
+  productsWithoutShopStockRow: number;
+  pendingDeductionsQty: number;
+};
+
+export async function appendProductsSyncDebugEntry(entry: ProductsSyncDebugEntry): Promise<void> {
+  try {
+    const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+    const raw = await AsyncStorage.getItem(TEMP_PRODUCTS_SYNC_DEBUG_KEY);
+    const list: ProductsSyncDebugEntry[] = raw ? JSON.parse(raw) : [];
+    list.push(entry);
+    const trimmed = list.slice(-20);
+    await AsyncStorage.setItem(TEMP_PRODUCTS_SYNC_DEBUG_KEY, JSON.stringify(trimmed));
+  } catch (e) {
+    console.warn('[OfflineDB] appendProductsSyncDebugEntry error:', e);
+  }
+}
+
+export async function getProductsSyncDebugEntries(): Promise<ProductsSyncDebugEntry[]> {
+  try {
+    const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+    const raw = await AsyncStorage.getItem(TEMP_PRODUCTS_SYNC_DEBUG_KEY);
+    const list: ProductsSyncDebugEntry[] = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list : [];
+  } catch (e) {
+    console.warn('[OfflineDB] getProductsSyncDebugEntries error:', e);
+    return [];
+  }
+}
+
+export async function clearProductsSyncDebugEntries(): Promise<void> {
+  try {
+    const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+    await AsyncStorage.removeItem(TEMP_PRODUCTS_SYNC_DEBUG_KEY);
+  } catch (e) {
+    console.warn('[OfflineDB] clearProductsSyncDebugEntries error:', e);
+  }
+}
+
 /**
  * Runs SQLite PRAGMA integrity_check on startup.
  * Returns true if the database is healthy, false if corruption is detected.

@@ -1073,7 +1073,54 @@ function PinSection() {
   );
 }
 
+// TODO(TEMPORARY): remove Sync debug UI after offline stock issue is diagnosed.
 function AboutSection() {
+  const [debugVisible, setDebugVisible] = useState(false);
+  const [debugEntries, setDebugEntries] = useState<string>('');
+  const [debugCopied, setDebugCopied] = useState(false);
+
+  const loadDebugEntries = async () => {
+    try {
+      const { getProductsSyncDebugEntries } = await import('@/lib/offlineDb');
+      const entries = await getProductsSyncDebugEntries();
+      const text = entries.length === 0
+        ? 'No [products-sync] entries yet.'
+        : entries.map((e) => JSON.stringify(e)).join('\n');
+      setDebugEntries(text);
+    } catch (e: any) {
+      setDebugEntries(`Failed to load debug entries: ${e?.message || String(e)}`);
+    }
+  };
+
+  const toggleDebug = async () => {
+    const next = !debugVisible;
+    setDebugVisible(next);
+    if (next) await loadDebugEntries();
+  };
+
+  const copyDebug = async () => {
+    const text = debugEntries || 'No [products-sync] entries yet.';
+    try {
+      // TODO(TEMPORARY): remove clipboard fallback chain with Sync debug UI.
+      try {
+        // @ts-ignore - expo-clipboard may not be installed in all environments
+        const Clipboard: any = await import('expo-clipboard');
+        await Clipboard.setStringAsync(text);
+      } catch {
+        const RN: any = require('react-native');
+        if (RN?.Clipboard?.setString) {
+          RN.Clipboard.setString(text);
+        } else {
+          throw new Error('Clipboard unavailable');
+        }
+      }
+      setDebugCopied(true);
+      setTimeout(() => setDebugCopied(false), 1500);
+    } catch {
+      Alert.alert('Sync debug', text);
+    }
+  };
+
   return (
     <View style={styles.section}>
       <View style={styles.sectionHeader}>
@@ -1087,15 +1134,35 @@ function AboutSection() {
           <Text style={styles.aboutLabel}>App Name</Text>
           <Text style={styles.aboutValue}>CrunchNum</Text>
         </View>
-        <View style={styles.aboutRow}>
+        <Pressable style={styles.aboutRow} onLongPress={toggleDebug} delayLongPress={500}>
           <Text style={styles.aboutLabel}>Version</Text>
           <Text style={styles.aboutValue}>1.4.0</Text>
-        </View>
+        </Pressable>
           <View style={styles.aboutRow}>
           <Text style={styles.aboutLabel}>Platform</Text>
           <Text style={styles.aboutValue}>Android Tablet</Text>
         </View>
       </View>
+
+      {/* TODO(TEMPORARY): remove Sync debug section after offline stock issue is diagnosed. */}
+      {debugVisible && (
+        <View style={styles.debugCard}>
+          <View style={styles.debugHeader}>
+            <Text style={styles.debugTitle}>Sync debug</Text>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <Pressable style={styles.debugBtn} onPress={loadDebugEntries}>
+                <Text style={styles.debugBtnText}>Refresh</Text>
+              </Pressable>
+              <Pressable style={styles.debugBtn} onPress={copyDebug}>
+                <Text style={styles.debugBtnText}>{debugCopied ? 'Copied' : 'Copy'}</Text>
+              </Pressable>
+            </View>
+          </View>
+          <ScrollView style={styles.debugScroll} nestedScrollEnabled>
+            <Text selectable style={styles.debugText}>{debugEntries || 'Loading...'}</Text>
+          </ScrollView>
+        </View>
+      )}
     </View>
   );
 }
@@ -1398,6 +1465,48 @@ const styles = StyleSheet.create({
     fontFamily: 'Inter_500Medium',
     fontSize: 14,
     color: C.text,
+  },
+  // TODO(TEMPORARY): remove Sync debug styles after offline stock issue is diagnosed.
+  debugCard: {
+    backgroundColor: C.card,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: C.border,
+    padding: 12,
+    gap: 10,
+  },
+  debugHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  debugTitle: {
+    fontFamily: 'Inter_600SemiBold',
+    fontSize: 14,
+    color: C.text,
+  },
+  debugBtn: {
+    backgroundColor: C.surface,
+    borderWidth: 1,
+    borderColor: C.border,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  debugBtnText: {
+    fontFamily: 'Inter_600SemiBold',
+    fontSize: 12,
+    color: C.text,
+  },
+  debugScroll: {
+    maxHeight: 220,
+  },
+  debugText: {
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontSize: 11,
+    color: C.textSecondary,
+    lineHeight: 16,
   },
   pulseContainer: {
     width: 64,

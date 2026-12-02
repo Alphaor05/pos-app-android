@@ -154,8 +154,10 @@ async function fetchProductsFromSupabase(shopId: string | null): Promise<Product
     return loadProductsFromCache(shopId);
   }
 
+  let productsWithoutShopStockRow = 0;
   const merged = (allRows ?? []).map((p: any) => {
     const shopData = p.product_shop_stock && p.product_shop_stock.length > 0 ? p.product_shop_stock[0] : null;
+    if (!shopData) productsWithoutShopStockRow++;
     return {
       id: p.id,
       name: p.name,
@@ -185,7 +187,7 @@ async function fetchProductsFromSupabase(shopId: string | null): Promise<Product
   // Account for pending local deductions to keep UI consistent until sync
   let finalProducts = merged as Product[];
   try {
-    const { getPendingDeductions, bulkAddProducts } = await import('@/lib/offlineDb');
+    const { getPendingDeductions, bulkAddProducts, countLocalProducts, appendProductsSyncDebugEntry } = await import('@/lib/offlineDb');
     const pendingDeductions = await getPendingDeductions(shopId);
 
     finalProducts = merged.map(p => {
@@ -199,6 +201,28 @@ async function fetchProductsFromSupabase(shopId: string | null): Promise<Product
 
     // Replace only this shop's cache bucket with the complete catalog.
     await bulkAddProducts(finalProducts.map(p => ({ ...p as any, in_stock: p.inStock })), shopId);
+
+    // TODO(TEMPORARY): remove products-sync debug logging after offline stock issue is diagnosed.
+    try {
+      const localCounts = await countLocalProducts(shopId);
+      const pendingDeductionsQty = Object.values(pendingDeductions).reduce((sum, qty) => sum + Number(qty || 0), 0);
+      const entry = {
+        timestamp: new Date().toISOString(),
+        shopId: shopId ?? null,
+        rowsFetched: allRows.length,
+        pageCount: Math.ceil(allRows.length / PRODUCT_PAGE_SIZE),
+        cursorBefore: null as null,
+        cursorAfter: null as null,
+        localProductCount: localCounts.products,
+        localStockRowCount: localCounts.stockRows,
+        productsWithoutShopStockRow,
+        pendingDeductionsQty,
+      };
+      console.info('[products-sync]', entry);
+      await appendProductsSyncDebugEntry(entry);
+    } catch (debugErr) {
+      console.warn('[products-sync] debug logging failed', debugErr);
+    }
   } catch (e) {
     console.warn('Sync products error:', e);
   }
