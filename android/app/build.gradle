@@ -131,6 +131,22 @@ android {
     androidResources {
         ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~'
     }
+    sourceSets {
+        main {
+            java {
+                // Leftover duplicate template sources under com/posterminal are
+                // not referenced by AndroidManifest and do not compile against
+                // this app's BuildConfig. Keep the files, exclude them from the
+                // build.
+                exclude 'com/posterminal/**'
+            }
+        }
+    }
+}
+
+// Belt-and-braces: Kotlin also compiles .kt files found under src/main/java.
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    exclude '**/com/posterminal/**'
 }
 
 // Apply static values from `gradle.properties` to the `android.packagingOptions`
