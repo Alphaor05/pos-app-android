@@ -62,11 +62,11 @@ class ResilientBluetoothConnection(private val device: BluetoothDevice) : Device
         }?.let { return it }
 
         Log.w(TAG, "Insecure SPP failed (${lastError?.message}); trying legacy channel-1 socket.")
-        // 3. Last resort: legacy channel-1 RFCOMM (firmware quirk).
-        val channelSocket = channelOneSocket() ?: throw EscPosConnectionException(
-            lastError?.message ?: "Unable to connect to bluetooth device."
-        )
+        // 3. Last resort: legacy channel-1 RFCOMM (firmware quirk). The socket
+        // must be recreated for every attempt because a failed connect() closes
+        // it, so reusing one instance would make attempts 2-3 fail immediately.
         repeat(MAX_ATTEMPTS) {
+            val channelSocket = channelOneSocket() ?: return@repeat
             val err = safeConnect(channelSocket, adapter)
             lastError = err
             if (err == null) return this
