@@ -46,6 +46,10 @@ let employeesSyncing = false;
 let accessLogSyncing = false;
 let messagesSyncing = false;
 
+export function isSalesSyncInProgress(): boolean {
+  return salesSyncInProgress;
+}
+
 function withTimeout<T>(promise: PromiseLike<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const id = setTimeout(() => reject(new Error('Sync timeout')), ms);

@@ -36,6 +36,7 @@ import {
   MaterialIcons,
 } from '@expo/vector-icons';
 import { supabase } from '@/lib/supabase';
+import { isSalesSyncInProgress } from '@/lib/sync';
 import { useAuth } from '@/context/AuthContext';
 import { MessageNotificationsBell } from '@/components/messages/NotificationsBell';
 import { useCart, CartItem } from '@/context/CartContext';
@@ -753,6 +754,10 @@ export default function POSScreen() {
   }, []);
 
   const onRefresh = async () => {
+    if (isSalesSyncInProgress()) {
+      setRefreshing(false);
+      return;
+    }
     setRefreshing(true);
     await refetch();
     setRefreshing(false);
@@ -783,6 +788,7 @@ export default function POSScreen() {
   useEffect(() => {
     const subscription = AppState.addEventListener('change', nextAppState => {
       if (nextAppState === 'active') {
+        if (isSalesSyncInProgress()) return;
         // Refetch all critical data when returning to foreground
         refetch();
         refetchDiscounts();
@@ -827,6 +833,7 @@ export default function POSScreen() {
     const prodChannel = supabase
       .channel('inventory_sync')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, async () => {
+        if (isSalesSyncInProgress()) return;
         debouncedInvalidate(['supabase-products', shopId]);
       })
       .on('postgres_changes', {
@@ -835,6 +842,7 @@ export default function POSScreen() {
         table: 'product_shop_stock',
         filter: shopId ? `shop_id=eq.${shopId}` : undefined
       }, async () => {
+        if (isSalesSyncInProgress()) return;
         debouncedInvalidate(['supabase-products', shopId]);
       })
       .on('postgres_changes', {
@@ -842,6 +850,7 @@ export default function POSScreen() {
         schema: 'public',
         table: 'discount_plans'
       }, async () => {
+        if (isSalesSyncInProgress()) return;
         debouncedInvalidate(['discount-plans', shopId]);
       })
       .on('postgres_changes', {
@@ -849,6 +858,7 @@ export default function POSScreen() {
         schema: 'public',
         table: 'pricing_plans'
       }, async () => {
+        if (isSalesSyncInProgress()) return;
         debouncedInvalidate(['pricing-plans', shopId]);
       })
       .on('postgres_changes', {
@@ -856,12 +866,28 @@ export default function POSScreen() {
         schema: 'public',
         table: 'receipt_designs'
       }, async () => {
+        if (isSalesSyncInProgress()) return;
         debouncedInvalidate(['receipt-design', shopId]);
       })
       .subscribe();
 
     return () => {
       if (supabase) supabase.removeChannel(prodChannel);
+    };
+  }, [queryClient, shopId]);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const sub = DeviceEventEmitter.addListener('sync_success', () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        queryClient.invalidateQueries({ queryKey: ['supabase-products', shopId] });
+      }, 1500);
+    });
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      sub.remove();
     };
   }, [queryClient, shopId]);
 
