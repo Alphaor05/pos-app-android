@@ -31,6 +31,42 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Configure Gradle mirror
+        run: |
+          mkdir -p ~/.gradle
+          cat > ~/.gradle/init.gradle <<'EOF'
+          // GitHub-hosted runners share IPs and Maven Central frequently answers
+          // with HTTP 429 (Too Many Requests). Prefer Google's official Maven
+          // Central mirror for every settings/build in this build, then fall
+          // back to the normal repositories.
+          def centralMirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = centralMirror }
+                  gradlePluginPortal()
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          allprojects {
+              buildscript {
+                  repositories {
+                      maven { url = centralMirror }
+                      google()
+                      mavenCentral()
+                  }
+              }
+              repositories {
+                  maven { url = centralMirror }
+                  google()
+                  mavenCentral()
+                  maven { url = 'https://www.jitpack.io' }
+              }
+          }
+          EOF
+
       - name: Install dependencies
         run: npm ci
 
@@ -38,7 +74,17 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease
+          for attempt in 1 2; do
+            echo "Gradle build attempt $attempt"
+            if ./gradlew assembleRelease --console=plain; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "Build attempt $attempt failed; retrying in 45s to ride out transient repository errors..."
+              sleep 45
+            fi
+          done
+          exit 1
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
